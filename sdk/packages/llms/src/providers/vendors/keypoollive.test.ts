@@ -706,6 +706,106 @@ describe("keypoollive provider", () => {
 		});
 	});
 
+	describe("affinity selection strategy (prompt-cache friendly)", () => {
+		/** Runs `count` requests with the given options and returns the key each one used. */
+		async function runWithOptions(
+			options: Record<string, unknown>,
+			count: number,
+			failFirstAttemptOnKey?: (usedKeys: string[]) => boolean,
+		): Promise<string[]> {
+			const usedKeys: string[] = [];
+			createOpenAICompatibleProviderMock.mockImplementation(
+				(cfg: GatewayResolvedProviderConfig) => ({
+					async *stream(): AsyncIterable<AgentModelEvent> {
+						usedKeys.push(String(cfg.apiKey));
+						if (failFirstAttemptOnKey?.(usedKeys)) {
+							throw new Error("Resource has been exhausted (quota)");
+						}
+						yield { type: "text-delta", text: "ok" };
+						yield { type: "finish", reason: "stop" };
+					},
+				}),
+			);
+			const { createKeypoolliveProvider } = await importFreshKeypoollive();
+			for (let i = 0; i < count; i++) {
+				const provider = createKeypoolliveProvider(baseConfig({ options }));
+				await collectEvents(provider, baseRequest(), baseContext());
+			}
+			return usedKeys;
+		}
+
+		it("routes the same affinityKey to the same key on every request", async () => {
+			mockVaultEnvironment(vaultConfig(["k_a1", "k_a2", "k_a3", "k_a4"]));
+			const used = await runWithOptions(
+				{ selectionStrategy: "affinity", affinityKey: "prefix-1", persistState: false },
+				5,
+			);
+			expect(used).toHaveLength(5);
+			expect(new Set(used).size).toBe(1);
+		});
+
+		it("spreads different affinity keys over the pool", async () => {
+			mockVaultEnvironment(vaultConfig(["k_b1", "k_b2", "k_b3", "k_b4"]));
+			const used: string[] = [];
+			// A fresh module per affinity key keeps the runs independent.
+			for (let i = 0; i < 12; i++) {
+				const [key] = await runWithOptions(
+					{ selectionStrategy: "affinity", affinityKey: `prefix-${i}`, persistState: false },
+					1,
+				);
+				used.push(key);
+			}
+			expect(new Set(used).size).toBeGreaterThan(1);
+		});
+
+		it("fails over to a different key within the same request and never retries the failed one", async () => {
+			mockVaultEnvironment(vaultConfig(["k_c1", "k_c2", "k_c3"]));
+			const used = await runWithOptions(
+				{ selectionStrategy: "affinity", affinityKey: "prefix-failover", persistState: false },
+				1,
+				// Fail only the very first attempt.
+				(keys) => keys.length === 1,
+			);
+			expect(used).toHaveLength(2);
+			expect(used[1]).not.toBe(used[0]);
+		});
+
+		it("falls back to balanced round-robin when no affinityKey is given", async () => {
+			mockVaultEnvironment(vaultConfig(["k_d1", "k_d2"]));
+			const used = await runWithOptions(
+				{ selectionStrategy: "affinity", persistState: false },
+				2,
+			);
+			expect(used).toEqual(["k_d1", "k_d2"]);
+		});
+
+		it("keeps the other prefixes on their key when a key is removed (rendezvous hashing)", async () => {
+			// Rank 12 prefixes over 4 keys, then over the same pool minus one key.
+			// Only prefixes that were on the removed key may move.
+			mockVaultEnvironment(vaultConfig(["k_e1", "k_e2", "k_e3", "k_e4"]));
+			const before: string[] = [];
+			for (let i = 0; i < 12; i++) {
+				before.push(
+					...(await runWithOptions(
+						{ selectionStrategy: "affinity", affinityKey: `p-${i}`, persistState: false },
+						1,
+					)),
+				);
+			}
+			const removed = before[0];
+			mockVaultEnvironment(
+				vaultConfig(["k_e1", "k_e2", "k_e3", "k_e4"].filter((k) => k !== removed)),
+			);
+			for (let i = 0; i < 12; i++) {
+				const [after] = await runWithOptions(
+					{ selectionStrategy: "affinity", affinityKey: `p-${i}`, persistState: false },
+					1,
+				);
+				if (before[i] !== removed) expect(after).toBe(before[i]);
+			}
+		});
+	});
+
 	describe("remote storage configuration", () => {
 		it("is disabled by default with no env var or explicit config", async () => {
 			const { isKeypoolRemoteStorageEnabled } = await importFreshKeypoollive();

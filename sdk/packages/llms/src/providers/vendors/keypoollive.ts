@@ -351,6 +351,32 @@ export interface KeypoolliveOptions {
 	loadUsageStats24h?: (
 		providerName: string,
 	) => Promise<Map<string, KeyStats24h>>;
+	/**
+	 * Key selection strategy.
+	 * - `"balanced"` (default): least-used key over the last 24h, round-robin
+	 *   when there is no usage data. Spreads cost evenly but scatters identical
+	 *   prompt prefixes over every key, which defeats provider-side prompt caches
+	 *   (those are per key/organisation).
+	 * - `"affinity"`: requests with the same `affinityKey` are routed to the same
+	 *   key (rendezvous hashing), so the provider's prompt cache can be reused.
+	 *   Unhealthy, expired and quota-exhausted keys are skipped, and a key that
+	 *   already failed during the current request is never retried, so failover
+	 *   is preserved. Falls back to `"balanced"` when `affinityKey` is empty.
+	 */
+	selectionStrategy?: "balanced" | "affinity";
+	/**
+	 * Stable identifier of the cacheable prompt prefix (e.g. a hash of the model
+	 * and system prompt). Only used by the `"affinity"` strategy. Must not
+	 * contain secrets: it is hashed together with a non-secret key suffix.
+	 */
+	affinityKey?: string;
+	/**
+	 * Number of top-ranked affinity candidates to spread load over (default 1 =
+	 * strict stickiness). With N > 1 the least-used of the N best-ranked keys is
+	 * chosen: still stable per prefix, but a hot prefix cannot saturate a single
+	 * key. Only used by the `"affinity"` strategy.
+	 */
+	affinityFanout?: number;
 }
 
 /**
@@ -1177,16 +1203,76 @@ function isQuotaExhausted(key: VaultKey): boolean {
 	return !!key.quotaResetAt && Date.now() < Date.parse(key.quotaResetAt);
 }
 
+/**
+ * Affinity selection parameters (see `KeypoolliveOptions.selectionStrategy`).
+ */
+interface AffinitySelection {
+	/** Stable id of the cacheable prompt prefix. */
+	key: string;
+	/** How many top-ranked candidates load is spread over (>= 1). */
+	fanout: number;
+	/** Key values that already failed during the current request. */
+	excluded: ReadonlySet<string>;
+}
+
+/**
+ * 53-bit string hash (cyrb53). Not cryptographic: it only needs to be fast,
+ * deterministic and well distributed so that rendezvous ranking is uniform. It
+ * is synchronous on purpose, so it works identically in Node and in Workers
+ * without depending on WebCrypto's async API inside the key selector.
+ */
+function hashString(input: string): number {
+	let h1 = 0xdeadbeef;
+	let h2 = 0x41c6ce57;
+	for (let i = 0; i < input.length; i++) {
+		const ch = input.charCodeAt(i);
+		h1 = Math.imul(h1 ^ ch, 2654435761);
+		h2 = Math.imul(h2 ^ ch, 1597334677);
+	}
+	h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+	h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+	return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+}
+
+/**
+ * Ranks keys for an affinity key with rendezvous (highest-random-weight)
+ * hashing: each key gets a score derived from (affinityKey, key suffix) and the
+ * highest score wins. Unlike `hash % n`, removing a key (cooldown, quota) only
+ * remaps the prefixes that were bound to that key; every other prefix keeps its
+ * key — and therefore its warm provider cache. The key *suffix* is hashed, never
+ * the secret itself.
+ */
+function rankByAffinity(keys: VaultKey[], affinityKey: string): VaultKey[] {
+	return keys
+		.map((k) => ({ k, score: hashString(`${affinityKey}|${keyMask(k.key)}`) }))
+		.sort((a, b) => b.score - a.score)
+		.map(({ k }) => k);
+}
+
 function selectNextKey(
 	providerName: string,
 	keys: VaultKey[],
 	statsMap: Map<string, KeyStats24h>,
 	stateKey: string = providerName,
+	affinity?: AffinitySelection,
 ): VaultKey | null {
 	const eligible = keys.filter((k) => k.type !== "expired" && !isQuotaExhausted(k));
 	if (eligible.length === 0) return null;
 
 	const usable = eligible.filter((k) => isKeyUsable(stateKey, k.key));
+
+	// Affinity: pick among the best-ranked healthy keys not yet tried by this
+	// request. When none is left, fall through to the balanced logic below so
+	// the all-keys-in-cooldown fallback keeps working unchanged.
+	if (affinity) {
+		const candidates = usable.filter((k) => !affinity.excluded.has(k.key));
+		if (candidates.length > 0) {
+			const top = rankByAffinity(candidates, affinity.key).slice(0, Math.max(1, affinity.fanout));
+			if (top.length === 1) return top[0];
+			// Spread over the top-N by lowest 24h cost (same ordering as below).
+			return [...top].sort((a, b) => compareKeyStats(statsMap, a, b))[0];
+		}
+	}
 
 	if (usable.length === 0) {
 		// All keys in cooldown — fall back to round-robin on eligible
@@ -1206,14 +1292,22 @@ function selectNextKey(
 	}
 
 	// Sort: min output tokens → min input tokens → min request count
-	const sorted = [...usable].sort((a, b) => {
-		const sa: KeyStats24h = statsMap.get(keyMask(a.key)) ?? { completionTokens: 0, promptTokens: 0, requestCount: 0 };
-		const sb: KeyStats24h = statsMap.get(keyMask(b.key)) ?? { completionTokens: 0, promptTokens: 0, requestCount: 0 };
-		if (sa.completionTokens !== sb.completionTokens) return sa.completionTokens - sb.completionTokens;
-		if (sa.promptTokens !== sb.promptTokens) return sa.promptTokens - sb.promptTokens;
-		return sa.requestCount - sb.requestCount;
-	});
+	const sorted = [...usable].sort((a, b) => compareKeyStats(statsMap, a, b));
 	return sorted[0];
+}
+
+/** Orders keys by 24h cost: min output tokens → min input tokens → min requests. */
+function compareKeyStats(
+	statsMap: Map<string, KeyStats24h>,
+	a: VaultKey,
+	b: VaultKey,
+): number {
+	const empty: KeyStats24h = { completionTokens: 0, promptTokens: 0, requestCount: 0 };
+	const sa = statsMap.get(keyMask(a.key)) ?? empty;
+	const sb = statsMap.get(keyMask(b.key)) ?? empty;
+	if (sa.completionTokens !== sb.completionTokens) return sa.completionTokens - sb.completionTokens;
+	if (sa.promptTokens !== sb.promptTokens) return sa.promptTokens - sb.promptTokens;
+	return sa.requestCount - sb.requestCount;
 }
 
 /**
@@ -1243,6 +1337,7 @@ function resolveNextApiConfig(
 	modelId?: string,
 	statsMap: Map<string, KeyStats24h> = new Map(),
 	stateKey: string = providerName,
+	affinity?: AffinitySelection,
 ): ResolvedApiConfig | null {
 	// Get provider from vault
 	const provider = vault.providers[providerName];
@@ -1260,7 +1355,7 @@ function resolveNextApiConfig(
 	if (!model) return null;
 
 	// Select the next key to use
-	const key = selectNextKey(providerName, provider.keys, statsMap, stateKey);
+	const key = selectNextKey(providerName, provider.keys, statsMap, stateKey, affinity);
 	if (!key) return null;
 
 	// Normalize supportsImages from inputModalities for vault providers that use
@@ -2055,6 +2150,13 @@ export const createKeypoolliveProvider: GatewayProviderFactory = (config) => ({
 		}
 		let lastError: unknown;
 
+		// Affinity strategy: keys that already failed during THIS request are
+		// excluded from re-selection. Without it, a failing affine key would be
+		// picked again until it crossed the failure threshold, burning every
+		// attempt on the same key.
+		const useAffinity = opts.selectionStrategy === "affinity" && !!opts.affinityKey;
+		const failedKeysThisRequest = new Set<string>();
+
 		/**
 		 * Key rotation loop - the core of the automatic key rotation system.
 		 *
@@ -2092,7 +2194,20 @@ export const createKeypoolliveProvider: GatewayProviderFactory = (config) => ({
 			} else {
 				// Auto mode: load vault and resolve next API configuration
 				const vault = await loadAiVault(getRequiredVaultUrl(), opts);
-				const resolved = resolveNextApiConfig(vault, providerName, modelId, statsMap, stateKey);
+				const resolved = resolveNextApiConfig(
+					vault,
+					providerName,
+					modelId,
+					statsMap,
+					stateKey,
+					useAffinity
+						? {
+								key: opts.affinityKey!,
+								fanout: opts.affinityFanout ?? 1,
+								excluded: failedKeysThisRequest,
+							}
+						: undefined,
+				);
 				if (!resolved) {
 					throw new Error(
 						`[keypoollive] No usable key found for provider "${providerName}" model "${modelId}"`,
@@ -2301,6 +2416,7 @@ export const createKeypoolliveProvider: GatewayProviderFactory = (config) => ({
 				}
 
 				// Key error detected - mark key as failed and rotate
+				failedKeysThisRequest.add(resolvedApiKey);
 				const updatedFailureCount = markKeyAsFailed(stateKey, resolvedApiKey);
 				clearVaultCache(vaultCacheKey); // Force vault reload in case it was updated
 				const errorMessage = err instanceof Error ? err.message : String(err);
