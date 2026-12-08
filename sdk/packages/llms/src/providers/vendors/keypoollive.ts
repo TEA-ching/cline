@@ -330,6 +330,32 @@ export interface KeypoolliveOptions {
 	 */
 	loadVaultText?: () => Promise<string> | string;
 	/**
+	 * Direct loader returning the vault ALREADY DECRYPTED (the parsed JSON, same
+	 * shape as the decrypted `ai.json`). Takes precedence over `loadVaultText` and
+	 * `vaultUrl`; no fetch, no secret and no decryption are involved.
+	 *
+	 * Why: decrypting the vault is a 100 000-iteration PBKDF2 (~100-300 ms of CPU).
+	 * A host that keeps its own cheaper copy of the decrypted vault (e.g. a Worker
+	 * with a 10 ms CPU budget) can hand it over here and skip that cost on every
+	 * cold start. The result is still cached per `scope` for the usual TTL.
+	 */
+	loadVaultConfig?: () => Promise<unknown> | unknown;
+	/**
+	 * Maximum number of keys tried for one request. Defaults to the number of keys
+	 * of the provider's pool. Lower it when each attempt is expensive: a request
+	 * the provider refuses on every key (e.g. a prompt above a shared token-per-
+	 * minute limit) otherwise walks the whole pool before failing.
+	 */
+	maxKeyAttempts?: number;
+	/**
+	 * Whether a key failure drops the cached vault so that the next attempt
+	 * reloads it (default `true`, historical behaviour: it makes vault edits
+	 * visible quickly). Set `false` when the vault comes from `loadVaultConfig` /
+	 * `loadVaultText`: reloading is then pointless and may cost a decryption per
+	 * failed key.
+	 */
+	reloadVaultOnKeyError?: boolean;
+	/**
 	 * Isolation scope for the vault cache and rotation state. Use one scope per
 	 * tenant/group so cooldowns, round-robin indexes and cached vaults never
 	 * leak across vaults. Defaults to the vault URL.
@@ -618,6 +644,13 @@ async function loadAiVault(
 	const cached = vaultCaches.get(cacheKey);
 	if (cached && Date.now() - cached.fetchedAt < VAULT_CACHE_TTL_MS) {
 		return cached.config;
+	}
+
+	// Host-supplied, already decrypted vault: nothing to fetch or decrypt.
+	if (options?.loadVaultConfig) {
+		const config = transformRawConfig((await options.loadVaultConfig()) as RawAiConfig);
+		vaultCaches.set(cacheKey, { config, fetchedAt: Date.now() });
+		return config;
 	}
 
 	// Resolve the decryption secret: per-provider option first, then the
@@ -2102,13 +2135,13 @@ export const createKeypoolliveProvider: GatewayProviderFactory = (config) => ({
 		let vaultUrl: string | undefined;
 		if (isAuto) {
 			vaultUrl = opts.vaultUrl ?? process.env.KEYPOOL_VAULT_URL;
-			if (!vaultUrl && opts.loadVaultText) {
+			if (!vaultUrl && (opts.loadVaultConfig || opts.loadVaultText)) {
 				// Custom loader without URL: synthesize a stable cache identifier
 				vaultUrl = `keypool-custom:${opts.scope ?? "default"}`;
 			}
 			if (!vaultUrl) {
 				throw new Error(
-					"[keypoollive] KEYPOOL_VAULT_URL environment variable is not set (required when apiKey is 'auto' and no vaultUrl/loadVaultText option is provided)",
+					"[keypoollive] KEYPOOL_VAULT_URL environment variable is not set (required when apiKey is 'auto' and no vaultUrl/loadVaultText/loadVaultConfig option is provided)",
 				);
 			}
 		}
@@ -2116,7 +2149,7 @@ export const createKeypoolliveProvider: GatewayProviderFactory = (config) => ({
 		const getRequiredVaultUrl = () => {
 			if (!vaultUrl) {
 				throw new Error(
-					"[keypoollive] KEYPOOL_VAULT_URL environment variable is not set (required when apiKey is 'auto' and no vaultUrl/loadVaultText option is provided)",
+					"[keypoollive] KEYPOOL_VAULT_URL environment variable is not set (required when apiKey is 'auto' and no vaultUrl/loadVaultText/loadVaultConfig option is provided)",
 				);
 			}
 			return vaultUrl;
@@ -2147,6 +2180,9 @@ export const createKeypoolliveProvider: GatewayProviderFactory = (config) => ({
 				const _poolKeys = _preVault.providers[providerName]?.keys;
 				if (_poolKeys?.length) MAX_KEY_ATTEMPTS = _poolKeys.length;
 			} catch { /* keep default */ }
+		}
+		if (typeof opts.maxKeyAttempts === "number" && opts.maxKeyAttempts >= 1) {
+			MAX_KEY_ATTEMPTS = Math.min(MAX_KEY_ATTEMPTS, Math.floor(opts.maxKeyAttempts));
 		}
 		let lastError: unknown;
 
@@ -2418,7 +2454,9 @@ export const createKeypoolliveProvider: GatewayProviderFactory = (config) => ({
 				// Key error detected - mark key as failed and rotate
 				failedKeysThisRequest.add(resolvedApiKey);
 				const updatedFailureCount = markKeyAsFailed(stateKey, resolvedApiKey);
-				clearVaultCache(vaultCacheKey); // Force vault reload in case it was updated
+				// Force a vault reload in case it was updated (historical behaviour). Hosts
+				// that supply the vault themselves opt out: each reload may cost a decryption.
+				if (opts.reloadVaultOnKeyError !== false) clearVaultCache(vaultCacheKey);
 				const errorMessage = err instanceof Error ? err.message : String(err);
 
 				// Mistral-only: the 3rd consecutive matching 401 is treated as

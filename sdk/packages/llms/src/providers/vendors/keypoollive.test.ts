@@ -806,6 +806,129 @@ describe("keypoollive provider", () => {
 		});
 	});
 
+	describe("host-supplied vault and bounded rotation (CPU-constrained runtimes)", () => {
+		/** Provider mock where every key is refused with a rate-limit error; counts the calls. */
+		function mockAlwaysRateLimited(): { calls: () => number } {
+			let n = 0;
+			createOpenAICompatibleProviderMock.mockImplementation(() => ({
+				async *stream(): AsyncIterable<AgentModelEvent> {
+					n += 1;
+					throw Object.assign(new Error("Rate limit exceeded"), { status: 429 });
+				},
+			}));
+			return { calls: () => n };
+		}
+
+		it("streams from loadVaultConfig without any fetch, secret or decryption", async () => {
+			delete process.env.KEYPOOL_VAULT_URL;
+			delete process.env.KEYPOOL_LIVE_SECRET;
+			const fetchMock = vi.fn();
+			vi.stubGlobal("fetch", fetchMock);
+			// Any attempt to decrypt would hit this and fail loudly.
+			vi.stubGlobal("crypto", {
+				subtle: {
+					importKey: vi.fn(() => { throw new Error("decryption must not be used"); }),
+				},
+			} as unknown as Crypto);
+
+			const usedKeys: string[] = [];
+			createOpenAICompatibleProviderMock.mockImplementation(
+				(cfg: GatewayResolvedProviderConfig) => ({
+					async *stream(): AsyncIterable<AgentModelEvent> {
+						usedKeys.push(String(cfg.apiKey));
+						yield { type: "text-delta", text: "ok" };
+						yield { type: "finish", reason: "stop" };
+					},
+				}),
+			);
+
+			const { createKeypoolliveProvider } = await importFreshKeypoollive();
+			const provider = createKeypoolliveProvider(
+				baseConfig({
+					options: {
+						loadVaultConfig: () => vaultConfig(["k_pre_1"]),
+						scope: "predecrypted",
+						remoteStorage: false,
+						persistState: false,
+					},
+				}),
+			);
+			await collectEvents(provider, baseRequest(), baseContext());
+
+			expect(usedKeys).toEqual(["k_pre_1"]);
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+
+		it("stops after maxKeyAttempts keys instead of walking the whole pool", async () => {
+			const provider = mockAlwaysRateLimited();
+			const { createKeypoolliveProvider } = await importFreshKeypoollive();
+			const p = createKeypoolliveProvider(
+				baseConfig({
+					options: {
+						loadVaultConfig: () => vaultConfig(["k1", "k2", "k3", "k4", "k5", "k6"]),
+						scope: "bounded",
+						maxKeyAttempts: 2,
+						remoteStorage: false,
+						persistState: false,
+					},
+				}),
+			);
+			await expect(collectEvents(p, baseRequest(), baseContext())).rejects.toThrow(/exhausted/);
+			expect(provider.calls()).toBe(2);
+		});
+
+		it("walks the whole pool by default (historical behaviour)", async () => {
+			const provider = mockAlwaysRateLimited();
+			const { createKeypoolliveProvider } = await importFreshKeypoollive();
+			const p = createKeypoolliveProvider(
+				baseConfig({
+					options: {
+						loadVaultConfig: () => vaultConfig(["k1", "k2", "k3", "k4"]),
+						scope: "unbounded",
+						remoteStorage: false,
+						persistState: false,
+					},
+				}),
+			);
+			await expect(collectEvents(p, baseRequest(), baseContext())).rejects.toThrow(/exhausted/);
+			expect(provider.calls()).toBe(4);
+		});
+
+		it("reloads the vault after each key failure by default, but not with reloadVaultOnKeyError: false", async () => {
+			const { createKeypoolliveProvider } = await importFreshKeypoollive();
+			const loads = { default: 0, optOut: 0 };
+
+			mockAlwaysRateLimited();
+			const withReload = createKeypoolliveProvider(
+				baseConfig({
+					options: {
+						loadVaultConfig: () => { loads.default += 1; return vaultConfig(["k1", "k2", "k3"]); },
+						scope: "reload-default",
+						remoteStorage: false,
+						persistState: false,
+					},
+				}),
+			);
+			await expect(collectEvents(withReload, baseRequest(), baseContext())).rejects.toThrow();
+
+			const noReload = createKeypoolliveProvider(
+				baseConfig({
+					options: {
+						loadVaultConfig: () => { loads.optOut += 1; return vaultConfig(["k1", "k2", "k3"]); },
+						scope: "reload-optout",
+						reloadVaultOnKeyError: false,
+						remoteStorage: false,
+						persistState: false,
+					},
+				}),
+			);
+			await expect(collectEvents(noReload, baseRequest(), baseContext())).rejects.toThrow();
+
+			expect(loads.default).toBeGreaterThan(1); // reloaded after failures
+			expect(loads.optOut).toBe(1); // loaded once, kept for every attempt
+		});
+	});
+
 	describe("remote storage configuration", () => {
 		it("is disabled by default with no env var or explicit config", async () => {
 			const { isKeypoolRemoteStorageEnabled } = await importFreshKeypoollive();
